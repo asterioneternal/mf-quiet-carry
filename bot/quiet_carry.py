@@ -90,7 +90,24 @@ def place_order(api_key: str, book: OrderBook, symbol: str, side: str, qty: str,
 
 
 def deribit_quote(instrument: str) -> tuple[float, float] | None:
-    doc = http_json(f"{DERIBIT_URL}/ticker?instrument_name={quote(instrument, safe='')}")
+    doc = None
+    for attempt in range(4):
+        try:
+            doc = http_json(f"{DERIBIT_URL}/ticker?instrument_name={quote(instrument, safe='')}")
+            break
+        except RuntimeError as exc:
+            if "429" not in str(exc):
+                raise
+            time.sleep(5 * (attempt + 1))
+    if doc is None:
+        # Ticker rate-limited: fall back to the one-shot book summary.
+        for row in btc_book_summaries():
+            if row.get("instrument_name") == instrument:
+                bid, ask = row.get("bid_price"), row.get("ask_price")
+                if bid is None or ask is None or float(bid) <= 0 or float(ask) <= 0:
+                    return None
+                return float(bid), float(ask)
+        return None
     result = doc.get("result") or {}
     bid, ask = result.get("best_bid_price"), result.get("best_ask_price")
     if bid is None or ask is None:
@@ -101,22 +118,35 @@ def deribit_quote(instrument: str) -> tuple[float, float] | None:
     return bid, ask
 
 
+def btc_book_summaries() -> list[dict]:
+    """One call returns bid/ask for every live USDC option; Deribit rate-limits
+    per-instrument ticker calls hard, so the picker never loops over them."""
+    doc = http_json(f"{DERIBIT_URL}/get_book_summary_by_currency?currency=USDC&kind=option")
+    return doc.get("result") or []
+
+
 def pick_btc_instrument() -> str | None:
-    """A near-money monthly BTC option with a meaningful premium: tight dollar
-    spread, so the 10%-of-mid refusal rule and the 5% wide-spread surcharge
-    both stay out of the way."""
-    doc = http_json(f"{DERIBIT_URL}/get_instruments?currency=BTC&kind=option&expired=false")
-    rows = doc.get("result") or []
-    monthly = [r for r in rows if "-27MAR27-" in r["instrument_name"]]
-    for row in monthly:
-        q = deribit_quote(row["instrument_name"])
-        if q is None:
+    """A USDC-settled BTC option matching predicted.gg's listing format, with a
+    meaningful premium and a tight quote: the deep-intrinsic region of the
+    chain quotes like the underlying (spread well under 1% of mid), which keeps
+    the 10%-of-mid refusal rule and the 5% wide-spread surcharge out of the way
+    and keeps the round trip's directional variance near zero."""
+    candidates = []
+    for row in btc_book_summaries():
+        name = row.get("instrument_name", "")
+        if not name.startswith("BTC_USDC-29JAN27-"):
             continue
-        bid, ask = q
+        bid, ask = row.get("bid_price"), row.get("ask_price")
+        if bid is None or ask is None or float(bid) <= 0 or float(ask) <= 0:
+            continue
+        bid, ask = float(bid), float(ask)
         mid = (bid + ask) / 2.0
-        if mid >= 400 and (ask - bid) / mid <= SPREAD_MAX_FRAC:
-            return row["instrument_name"]
-    return None
+        if mid >= 1000 and (ask - bid) / mid <= SPREAD_MAX_FRAC:
+            candidates.append((ask - bid, name))
+    if not candidates:
+        return None
+    candidates.sort()
+    return candidates[0][1]
 
 
 def in_us_session(now_utc) -> bool:
